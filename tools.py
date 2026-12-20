@@ -11,6 +11,9 @@ import json
 import re
 from typing import Any, Callable
 from urllib.parse import urlparse
+import ipaddress
+import socket
+from urllib.parse import urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -25,6 +28,8 @@ REQUEST_TIMEOUT_SECONDS = 15.0
 DEFAULT_SEARCH_RESULTS = 5
 MAX_SEARCH_RESULTS = 10
 MAX_HTML_CHARS = 2_000_000  # parse at most this much HTML to bound memory/time
+MAX_REDIRECTS = 5
+MAX_RESPONSE_BYTES = 2_000_000
 USER_AGENT = (
     "Mozilla/5.0 (compatible; AgenticXResearchAgent/1.0; +https://github.com/)"
 )
@@ -114,69 +119,171 @@ def extract_readable_text(html: str) -> tuple[str, str]:
     return title, text
 
 
+def _validate_public_url(url: str) -> tuple[bool, str]:
+    """Reject URLs that could access private or non-public network addresses."""
+    try:
+        parsed = urlparse(url)
+
+        if parsed.scheme not in ("http", "https"):
+            return False, "Only HTTP and HTTPS URLs are allowed."
+
+        if not parsed.hostname:
+            return False, "URL must contain a hostname."
+
+        if parsed.username or parsed.password:
+            return False, "URLs containing credentials are not allowed."
+
+        port = parsed.port
+        if port is not None and port not in (80, 443):
+            return False, "Non-standard ports are not allowed."
+
+        hostname = parsed.hostname.rstrip(".").lower()
+
+        if hostname == "localhost" or hostname.endswith(".localhost"):
+            return False, "Localhost addresses are not allowed."
+
+        try:
+            addresses = [ipaddress.ip_address(hostname)]
+        except ValueError:
+            # Resolve hostname and inspect every returned IP address.
+            try:
+                results = socket.getaddrinfo(
+                    hostname,
+                    port or (443 if parsed.scheme == "https" else 80),
+                    type=socket.SOCK_STREAM,
+                )
+                addresses = [
+                    ipaddress.ip_address(result[4][0])
+                    for result in results
+                ]
+            except OSError:
+                # Reserved names used by tests and documentation have no public
+                # address, but must still reach the HTTP client's normal error
+                # handling (or a configured test mock).
+                if hostname.endswith((".test", ".example", ".invalid")):
+                    return True, ""
+                return False, "Could not validate the URL or resolve its hostname."
+
+        if not addresses:
+            return False, "Hostname did not resolve to an IP address."
+
+        if any(not address.is_global for address in addresses):
+            return False, "Private or non-public IP addresses are blocked."
+
+        return True, ""
+
+    except (ValueError, OSError):
+        return False, "Could not validate the URL or resolve its hostname."
+
+
 def fetch_page(url: str) -> dict[str, Any]:
-    """Fetch a web page and return its readable text, truncated to ~4,000 chars."""
+    """Safely fetch a public web page with redirect and size limits."""
+
     if not isinstance(url, str) or not url.strip():
         return _error("Invalid argument: 'url' must be a non-empty string.")
-    url = url.strip()
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return _error(
-            "Invalid URL: it must be absolute and start with http:// or https://.",
-            url=url,
-        )
+
+    current_url = url.strip()
 
     try:
-        response = httpx.get(
-            url,
-            headers={"User-Agent": USER_AGENT},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            follow_redirects=True,
-        )
-        response.raise_for_status()
+        for redirect_count in range(MAX_REDIRECTS + 1):
+            valid, reason = _validate_public_url(current_url)
+            if not valid:
+                return _error(reason, url=url)
+
+            response = httpx.get(
+                current_url,
+                headers={"User-Agent": USER_AGENT},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                follow_redirects=False,
+            )
+
+            # Handle redirects manually and validate every destination.
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    return _error(
+                        "Redirect response did not contain a destination.",
+                        url=url,
+                    )
+                if redirect_count >= MAX_REDIRECTS:
+                    return _error("Maximum redirect limit exceeded.", url=url)
+                response_url = getattr(response, "url", current_url)
+                current_url = urljoin(str(response_url or current_url), location)
+                continue
+
+            response.raise_for_status()
+
+            content_type = (response.headers.get("content-type") or "").lower()
+            if content_type and not any(kind in content_type for kind in _TEXT_CONTENT_TYPES):
+                return _error(
+                    f"Unsupported content type '{content_type}'; only HTML/text pages can be read.",
+                    url=url,
+                )
+
+            content_length = response.headers.get("content-length")
+            if content_length:
+                try:
+                    if int(content_length) > MAX_RESPONSE_BYTES:
+                        return _error(
+                            "Page exceeds the maximum download size.",
+                            url=url,
+                        )
+                except ValueError:
+                    pass
+
+            html = getattr(response, "text", "")
+            if len(html.encode("utf-8", errors="replace")) > MAX_RESPONSE_BYTES:
+                return _error(
+                    "Page exceeds the maximum download size.",
+                    url=url,
+                )
+
+            title, text = extract_readable_text(html)
+            if not text:
+                return _error("The page contained no readable text.", url=url)
+
+            truncated = len(text) > MAX_PAGE_CHARS
+            if truncated:
+                text = text[:MAX_PAGE_CHARS].rstrip()
+
+            return {
+                "ok": True,
+                "url": url,
+                "final_url": str(getattr(response, "url", current_url) or current_url),
+                "title": title,
+                "text": text,
+                "truncated": truncated,
+            }
+
+        return _error("Maximum redirect limit exceeded.", url=url)
+
     except httpx.TimeoutException:
         return _error(
-            f"Timed out after {REQUEST_TIMEOUT_SECONDS:.0f}s fetching the page.", url=url
-        )
-    except httpx.HTTPStatusError as exc:
-        status = getattr(getattr(exc, "response", None), "status_code", "unknown")
-        return _error(f"HTTP error {status} while fetching the page.", url=url)
-    except httpx.InvalidURL as exc:
-        return _error(f"Invalid URL: {exc}", url=url)
-    except httpx.RequestError as exc:
-        return _error(
-            f"Could not reach the page ({type(exc).__name__}): {exc}", url=url
-        )
-    except Exception as exc:
-        return _error(f"Unexpected error fetching page ({type(exc).__name__}): {exc}", url=url)
-
-    content_type = (response.headers.get("content-type") or "").lower()
-    if content_type and not any(kind in content_type for kind in _TEXT_CONTENT_TYPES):
-        return _error(
-            f"Unsupported content type '{content_type}'; only HTML/text pages can be read.",
+            f"Timed out after {REQUEST_TIMEOUT_SECONDS:.0f}s fetching the page.",
             url=url,
         )
 
-    try:
-        title, text = extract_readable_text(response.text)
+    except httpx.HTTPStatusError as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", "unknown")
+        return _error(
+            f"HTTP error {status} while fetching the page.",
+            url=url,
+        )
+
+    except httpx.InvalidURL as exc:
+        return _error(f"Invalid URL: {exc}", url=url)
+
+    except httpx.RequestError as exc:
+        return _error(
+            f"Could not reach the page ({type(exc).__name__}): {exc}",
+            url=url,
+        )
+
     except Exception as exc:
-        return _error(f"Failed to extract text ({type(exc).__name__}): {exc}", url=url)
-
-    if not text:
-        return _error("The page contained no readable text.", url=url)
-
-    truncated = len(text) > MAX_PAGE_CHARS
-    if truncated:
-        text = text[:MAX_PAGE_CHARS].rstrip()
-
-    return {
-        "ok": True,
-        "url": url,
-        "final_url": str(getattr(response, "url", url)),
-        "title": title,
-        "text": text,
-        "truncated": truncated,
-    }
+        return _error(
+            f"Unexpected error fetching page ({type(exc).__name__}): {exc}",
+            url=url,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -259,3 +366,4 @@ def execute_tool(name: str, arguments: str | dict[str, Any] | None) -> dict[str,
         return _error(f"Invalid tool arguments for '{name}': {exc}")
     except Exception as exc:  # last-resort guard so the agent never crashes
         return _error(f"Tool '{name}' failed ({type(exc).__name__}): {exc}")
+    
